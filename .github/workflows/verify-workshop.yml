@@ -27,3 +27,6 @@ jobs:
           curl -fsS --max-time 20 -b cookies.txt "$url/api/session" -o state.json
           jq -e '.authenticated == true and .role == "guest"' state.json
           echo 'Live health, updated HTML, and automatic no-code guest session verified.'
+          curl -fsS --max-time 100 -b cookies.txt -c cookies.txt -H "Origin: $url" -H 'X-Koma-Client: 1' -H 'Content-Type: application/json' -d '{"answers":["小さなロボット","朝の公園","風船が飛ぶ","友達と追いかける","風船を見つけて笑う"],"style":"anime"}' "$url/api/generate" -o result.json
+          python -c 'import json,base64; x=json.load(open("result.json")); data=x["image"].split(",",1)[1]; b=base64.b64decode(data,validate=True); assert len(b)>10000; assert b[:2]==b"\xff\xd8" or b[:8]==b"\x89PNG\r\n\x1a\n" or (b[:4]==b"RIFF" and b[8:12]==b"WEBP"); assert x["remaining"]==4; print("AI image bytes:",len(b),"remaining:",x["remaining"])'
+          echo 'Live AI image generation verified with fictional test data.'
