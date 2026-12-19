@@ -1,0 +1,29 @@
+name: Verify live workshop
+on:
+  push:
+    paths:
+      - .github/workflows/verify-workshop.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  live:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Check current public deployment and automatic guest session
+        shell: bash
+        run: |
+          set -euo pipefail
+          url=https://ai-4koma-manga-kobo-taikenkai.selfwilled6412.workers.dev
+          curl -fsS --max-time 20 "$url/api/health" -o health.json
+          jq '{ready,version,mode,dailyCap}' health.json
+          jq -e '.ready == true and .mode == "auto-session"' health.json
+          curl -fsS --max-time 20 "$url/" -o page.html
+          grep -q '/api/start' page.html
+          curl -fsS --max-time 20 -c cookies.txt -H "Origin: $url" -H 'X-Koma-Client: 1' -H 'Content-Type: application/json' -d '{}' "$url/api/start" -o session.json
+          jq '{ok,role,remaining}' session.json
+          jq -e '.ok == true and .role == "guest" and .remaining > 0' session.json
+          curl -fsS --max-time 20 -b cookies.txt "$url/api/session" -o state.json
+          jq -e '.authenticated == true and .role == "guest"' state.json
+          echo 'Live health, updated HTML, and automatic no-code guest session verified.'
