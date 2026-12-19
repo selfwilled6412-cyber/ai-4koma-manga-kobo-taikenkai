@@ -32,6 +32,7 @@ export default {
         const body = await readJson(request);
         const code = typeof body?.code === "string" ? body.code.trim() : "";
         if (!code || !(await safeEqual(code, env.APP_ACCESS_CODE))) {
+          await new Promise((resolve) => setTimeout(resolve, 900));
           return json({ error: "合言葉が違います。スタッフに確認してください。" }, 401);
         }
         const token = await makeToken(env.SESSION_SECRET, 0);

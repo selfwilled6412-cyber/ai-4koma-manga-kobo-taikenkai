@@ -3,7 +3,7 @@ import json, os, secrets, sys
 sys.path.insert(0, "/home/hatch/workspace/proactivity/ai-4koma-kagoshima-2026-12-19/taikenkai")
 from deploy import call, ACCOUNT, SCRIPT, HERE
 
-access_code = "kagoshima-4koma-" + "".join(secrets.choice("0123456789") for _ in range(4))
+access_code = "manga-" + "".join(secrets.choice("abcdefghjkmnpqrstuvwxyz23456789") for _ in range(6))
 status, data = call("PUT", f"/accounts/{ACCOUNT}/workers/scripts/{SCRIPT}/secrets",
                     json.dumps({"name": "APP_ACCESS_CODE", "text": access_code, "type": "secret_text"}).encode(),
                     "application/json")

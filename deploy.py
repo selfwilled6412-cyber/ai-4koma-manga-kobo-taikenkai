@@ -55,7 +55,7 @@ def main():
     if not show("deploy", status, data):
         sys.exit(1)
 
-    access_code = "kagoshima-4koma-" + "".join(secrets.choice("0123456789") for _ in range(4))
+    access_code = "manga-" + "".join(secrets.choice("abcdefghjkmnpqrstuvwxyz23456789") for _ in range(6))
     for name, text in [("APP_ACCESS_CODE", access_code),
                        ("SESSION_SECRET", secrets.token_urlsafe(48))]:
         status, data = call("PUT", f"/accounts/{ACCOUNT}/workers/scripts/{SCRIPT}/secrets",
