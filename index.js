@@ -1,13 +1,25 @@
 // AI 4コマ漫画工房 体験会版 (2026-12-20 鹿児島体験会用)
-// 既存の伝言ゲーム Worker とは別アプリ。認証・生成上限つき。
-// 合言葉と署名鍵は Worker secret (APP_ACCESS_CODE / SESSION_SECRET) のみで保持し、
-// クライアントや公開ソースには埋め込まない。
+// 既存の伝言ゲーム Worker とは別アプリ。
+// 参加者は自動セッションで合言葉入力なし。スタッフは ?staff=1 から合言葉で入り、
+// 参加者枠とは分離した予約枠を使う。合言葉と署名鍵は Worker secret
+// (APP_ACCESS_CODE / SESSION_SECRET) のみで保持し、公開ソースには埋め込まない。
+// 生成は Durable Object (LimitGuard) がサーバー側で日次総量・IP別回数・間隔を
+// 原子的に予約してからでないと実行しない。制限基盤が無い場合は生成せず
+// テンプレート描画へ誘導する (無制限開放しない)。
 
 const IMAGE_MODEL = "@cf/black-forest-labs/flux-2-klein-4b";
 const PROMPT_MODEL = "@cf/meta/llama-3.1-8b-instruct-fast";
-const MAX_GENERATIONS_PER_SESSION = 10;
 const COOKIE = "koma_session";
 const SESSION_MAX_AGE = 60 * 60 * 12;
+// 無料枠 (Workers AI 10,000 neurons/日, 00:00 UTC リセット) の内側に収める上限。
+// 画像 1024x1024 は約104 neurons/回 + 文章変換が少し。合計60回/日で約6,500 neurons。
+const LIMITS = {
+  guest: { session: 5, ipPerDay: 15, globalPerDay: 40, minIntervalMs: 25_000 },
+  staff: { session: 30, ipPerDay: 30, globalPerDay: 20, minIntervalMs: 8_000 },
+};
+const MAX_CONCURRENT = 2;
+const inFlight = new Set();
+let inFlightCount = 0;
 
 const STYLES = {
   anime: "vibrant modern Japanese anime illustration, clean bold outlines, vivid colors",
@@ -24,10 +36,22 @@ export default {
         return html(HTML);
       }
       if (url.pathname === "/api/health" && request.method === "GET") {
-        return json({ ready: Boolean(env.APP_ACCESS_CODE && env.SESSION_SECRET), app: "ai-4koma-taikenkai", version: "2026-12-19-1" });
+        return json({ ready: secretsReady(env), app: "ai-4koma-taikenkai", version: "2026-12-20-2", mode: "auto-session", dailyCap: LIMITS.guest.globalPerDay + LIMITS.staff.globalPerDay });
+      }
+      if (url.pathname === "/api/start" && request.method === "POST") {
+        // 参加者用自動セッション。合言葉入力は不要だが、同一オリジン画面からの
+        // 開始だけを受け付け、生成回数はセッション/IP/日次総量で制限する。
+        if (!validClientRequest(request, url)) return json({ error: "不正なリクエストです。" }, 403);
+        if (!secretsReady(env)) return json({ error: "初期設定がまだ完了していません。テンプレート描画で完成できます。" }, 503);
+        const existing = await readSession(request, env);
+        if (existing) {
+          return json({ ok: true, role: existing.role, remaining: Math.max(0, LIMITS[existing.role].session - existing.count) });
+        }
+        const token = await makeToken(env.SESSION_SECRET, 0, "guest");
+        return json({ ok: true, role: "guest", remaining: LIMITS.guest.session }, 200, { "Set-Cookie": cookie(token) });
       }
       if (url.pathname === "/api/login" && request.method === "POST") {
-        if (!sameOrigin(request, url)) return json({ error: "不正なリクエストです。" }, 403);
+        if (!validClientRequest(request, url)) return json({ error: "不正なリクエストです。" }, 403);
         if (!secretsReady(env)) return json({ error: "初期設定がまだ完了していません。スタッフにお知らせください。" }, 503);
         const body = await readJson(request);
         const code = typeof body?.code === "string" ? body.code.trim() : "";
@@ -35,60 +59,40 @@ export default {
           await new Promise((resolve) => setTimeout(resolve, 900));
           return json({ error: "合言葉が違います。スタッフに確認してください。" }, 401);
         }
-        const token = await makeToken(env.SESSION_SECRET, 0);
-        return json({ ok: true, remaining: MAX_GENERATIONS_PER_SESSION }, 200, { "Set-Cookie": cookie(token) });
+        const token = await makeToken(env.SESSION_SECRET, 0, "staff");
+        return json({ ok: true, role: "staff", remaining: LIMITS.staff.session }, 200, { "Set-Cookie": cookie(token) });
       }
       if (url.pathname === "/api/session" && request.method === "GET") {
         if (!secretsReady(env)) return json({ authenticated: false, remaining: 0 });
         const s = await readSession(request, env);
-        return json({ authenticated: Boolean(s), remaining: s ? MAX_GENERATIONS_PER_SESSION - s.count : 0 });
+        return json({ authenticated: Boolean(s), role: s ? s.role : null, remaining: s ? Math.max(0, LIMITS[s.role].session - s.count) : 0 });
       }
       if (url.pathname === "/api/generate" && request.method === "POST") {
-        if (!sameOrigin(request, url)) return json({ error: "不正なリクエストです。" }, 403);
-        if (!secretsReady(env)) return json({ error: "初期設定がまだ完了していません。" }, 503);
+        if (!validClientRequest(request, url)) return json({ error: "不正なリクエストです。" }, 403);
+        if (!secretsReady(env)) return json({ error: "初期設定がまだ完了していません。テンプレート描画で完成できます。" }, 503);
         const s = await readSession(request, env);
-        if (!s) return json({ error: "もう一度合言葉を入力してください。" }, 401);
-        if (s.count >= MAX_GENERATIONS_PER_SESSION) {
-          return json({ error: "この端末の生成上限に達しました。スタッフにお声がけください。" }, 429);
+        if (!s) return json({ error: "セッションが切れました。ページを再読み込みしてください。" }, 401);
+        if (s.count >= LIMITS[s.role].session) {
+          return json({ error: "この端末の生成上限に達しました。テンプレート描画で完成させるか、スタッフにお声がけください。" }, 429);
         }
         const body = await readJson(request);
         const answers = normalizeAnswers(body?.answers);
         if (!answers) return json({ error: "5つの質問すべてに答えてください。" }, 400);
         const style = STYLES[body?.style] ? body.style : "anime";
 
-        const english = await translateScenes(env, answers);
-        const prompt = [
-          "One single image containing a clean 2x2 grid of four equal comic panels separated by thick white gutters and black panel borders.",
-          "The same main character with identical appearance, outfit and colors appears in all four panels, in reading order left-to-right, top-to-bottom.",
-          "Panel 1 (top-left): " + english[0],
-          "Panel 2 (top-right): " + english[1],
-          "Panel 3 (bottom-left): " + english[2],
-          "Panel 4 (bottom-right): " + english[3],
-          "Visual style: " + STYLES[style] + ".",
-          "ABSOLUTELY NO TEXT: no letters, words, captions, speech bubbles, signs, logos or watermarks anywhere.",
-          "Safe, cheerful, non-graphic scene for a public family event.",
-        ].join(" ");
-
-        const form = new FormData();
-        form.append("prompt", prompt);
-        form.append("width", "1024");
-        form.append("height", "1024");
-        const formResponse = new Response(form);
-        if (!formResponse.body) throw new Error("AI_FORM_BODY_MISSING");
-        const generated = await env.AI.run(IMAGE_MODEL, {
-          multipart: {
-            body: formResponse.body,
-            contentType: formResponse.headers.get("content-type") || "multipart/form-data",
-          },
-        });
-        if (!generated || !generated.image) throw new Error("AI_IMAGE_MISSING");
-
-        const token = await makeToken(env.SESSION_SECRET, s.count + 1);
-        return json(
-          { image: "data:image/jpeg;base64," + generated.image, remaining: MAX_GENERATIONS_PER_SESSION - s.count - 1 },
-          200,
-          { "Set-Cookie": cookie(token) }
-        );
+        // 連打・同時実行防止 (同一 isolate 内) + サーバー側総量予約 (Durable Object)。
+        const ipHash = await hashIp(request, env);
+        if (inFlight.has(ipHash) || inFlightCount >= MAX_CONCURRENT) {
+          return json({ error: "いま生成中です。少し待ってからもう一度お試しください。" }, 429);
+        }
+        inFlight.add(ipHash); inFlightCount++;
+        try {
+          const reserve = await reserveGeneration(env, s.role, ipHash);
+          if (!reserve.ok) return json({ error: reserve.error }, 429);
+          return await generateComic(env, answers, style, s);
+        } finally {
+          inFlight.delete(ipHash); inFlightCount--;
+        }
       }
       return json({ error: "ページが見つかりません。" }, 404);
     } catch (error) {
@@ -98,8 +102,44 @@ export default {
   },
 };
 
+async function generateComic(env, answers, style, s) {
+  const english = await translateScenes(env, answers);
+  const prompt = [
+    "One single image containing a clean 2x2 grid of four equal comic panels separated by thick white gutters and black panel borders.",
+    "The same main character with identical appearance, outfit and colors appears in all four panels, in reading order left-to-right, top-to-bottom.",
+    "Panel 1 (top-left): " + english[0],
+    "Panel 2 (top-right): " + english[1],
+    "Panel 3 (bottom-left): " + english[2],
+    "Panel 4 (bottom-right): " + english[3],
+    "Visual style: " + STYLES[style] + ".",
+    "ABSOLUTELY NO TEXT: no letters, words, captions, speech bubbles, signs, logos or watermarks anywhere.",
+    "Safe, cheerful, non-graphic scene for a public family event.",
+  ].join(" ");
+
+  const form = new FormData();
+  form.append("prompt", prompt);
+  form.append("width", "1024");
+  form.append("height", "1024");
+  const formResponse = new Response(form);
+  if (!formResponse.body) throw new Error("AI_FORM_BODY_MISSING");
+  const generated = await env.AI.run(IMAGE_MODEL, {
+    multipart: {
+      body: formResponse.body,
+      contentType: formResponse.headers.get("content-type") || "multipart/form-data",
+    },
+  });
+  if (!generated || !generated.image) throw new Error("AI_IMAGE_MISSING");
+
+  const token = await makeToken(env.SESSION_SECRET, s.count + 1, s.role);
+  return json(
+    { image: "data:image/jpeg;base64," + generated.image, remaining: LIMITS[s.role].session - s.count - 1 },
+    200,
+    { "Set-Cookie": cookie(token) }
+  );
+}
+
 function secretsReady(env) {
-  return Boolean(env.APP_ACCESS_CODE && env.SESSION_SECRET && env.SESSION_SECRET.length >= 32 && env.AI);
+  return Boolean(env.APP_ACCESS_CODE && env.SESSION_SECRET && env.SESSION_SECRET.length >= 32 && env.AI && env.LIMITS);
 }
 
 async function translateScenes(env, answers) {
@@ -156,9 +196,73 @@ async function readJson(request) {
   }
 }
 
-function sameOrigin(request, url) {
-  const origin = request.headers.get("Origin");
-  return !origin || origin === url.origin;
+function validClientRequest(request, url) {
+  // ブラウザ画面からの同一オリジン POST のみ。Origin 必須 + 専用ヘッダで
+  // 他サイトのフォームや単純なスクリプト連打を弾く (上限そのものは LimitGuard)。
+  return request.headers.get("Origin") === url.origin &&
+    request.headers.get("X-Koma-Client") === "1";
+}
+
+async function hashIp(request, env) {
+  const ip = request.headers.get("CF-Connecting-IP") || "unknown";
+  return (await hmac(env.SESSION_SECRET, "ip:" + ip)).slice(0, 32);
+}
+
+async function reserveGeneration(env, role, ipHash) {
+  const stub = env.LIMITS.get(env.LIMITS.idFromName("global"));
+  const res = await stub.fetch("https://limit-guard/reserve", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ role, ipHash }),
+  });
+  const data = await res.json().catch(() => null);
+  if (res.ok && data && data.ok) return { ok: true };
+  return { ok: false, error: (data && data.error) || "生成上限を確認できませんでした。テンプレート描画で完成できます。" };
+}
+
+// 日次総量・IP別回数・最小間隔を単一インスタンスで直列化して予約する。
+// カウンタは UTC 日付キーで持ち、Workers AI 無料枠のリセット (00:00 UTC) と揃える。
+export class LimitGuard {
+  constructor(state) {
+    this.state = state;
+    this.chain = Promise.resolve();
+  }
+  async fetch(request) {
+    const run = () => this.reserve(request);
+    const result = this.chain.then(run, run);
+    this.chain = result.then(() => {}, () => {});
+    return result;
+  }
+  async reserve(request) {
+    let body;
+    try { body = await request.json(); } catch { return json({ ok: false, error: "不正なリクエストです。" }, 400); }
+    const role = body && body.role === "staff" ? "staff" : "guest";
+    const ipHash = body && typeof body.ipHash === "string" ? body.ipHash.slice(0, 64) : "unknown";
+    const lim = LIMITS[role];
+    const now = Date.now();
+    const day = new Date(now).toISOString().slice(0, 10);
+    const globalKey = "g:" + day + ":" + role;
+    const ipKey = "ip:" + day + ":" + role + ":" + ipHash;
+    const [globalCount, ipRec] = await Promise.all([
+      this.state.storage.get(globalKey),
+      this.state.storage.get(ipKey),
+    ]);
+    const g = typeof globalCount === "number" ? globalCount : 0;
+    const rec = ipRec && typeof ipRec === "object" ? ipRec : { count: 0, last: 0 };
+    if (g >= lim.globalPerDay) {
+      return json({ ok: false, error: "今日のAI生成枠を使い切りました。テンプレート描画で完成できます。" }, 429);
+    }
+    if (rec.count >= lim.ipPerDay) {
+      return json({ ok: false, error: "この回線の今日の生成上限に達しました。テンプレート描画で完成できます。" }, 429);
+    }
+    if (now - rec.last < lim.minIntervalMs) {
+      return json({ ok: false, error: "少し間を空けてからもう一度お試しください。" }, 429);
+    }
+    // 生成前に予約として数える。失敗しても枠は戻さない (課金・連打防止を優先)。
+    await this.state.storage.put(globalKey, g + 1);
+    await this.state.storage.put(ipKey, { count: rec.count + 1, last: now });
+    return json({ ok: true, globalUsed: g + 1, ipUsed: rec.count + 1 });
+  }
 }
 
 // ---- 署名セッション (HMAC-SHA256) ----
@@ -178,8 +282,8 @@ function b64url(bytes) {
   for (const b of bytes) s += String.fromCharCode(b);
   return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
-async function makeToken(secret, count) {
-  const payload = JSON.stringify({ c: count, exp: Math.floor(Date.now() / 1000) + SESSION_MAX_AGE });
+async function makeToken(secret, count, role) {
+  const payload = JSON.stringify({ c: count, role: role === "staff" ? "staff" : "guest", exp: Math.floor(Date.now() / 1000) + SESSION_MAX_AGE });
   const body = b64url(new TextEncoder().encode(payload));
   return body + "." + (await hmac(secret, body));
 }
@@ -192,7 +296,7 @@ async function readSession(request, env) {
   try {
     const payload = JSON.parse(atob(body.replace(/-/g, "+").replace(/_/g, "/")));
     if (!payload || typeof payload.c !== "number" || payload.exp < Math.floor(Date.now() / 1000)) return null;
-    return { count: payload.c };
+    return { count: payload.c, role: payload.role === "staff" ? "staff" : "guest" };
   } catch {
     return null;
   }
@@ -305,9 +409,10 @@ const HTML = `<!DOCTYPE html>
     <div class="step-label">スタッフ用</div>
     <div class="question">合言葉を入れてスタート</div>
     <input type="password" id="code" autocomplete="off" placeholder="合言葉">
-    <div class="nav"><button class="btn btn-primary" id="login-btn">はじめる</button></div>
+    <div class="nav"><button class="btn btn-primary" id="login-btn">スタッフとして始める</button></div>
+    <div class="nav"><button class="btn btn-ghost" id="login-template-btn">合言葉なしでテンプレート描画だけ使う</button></div>
     <div id="login-error" class="error hidden"></div>
-    <p class="note">合言葉はスタッフだけが入力します。参加者のみなさんは、このあとの質問に答えるだけです。</p>
+    <p class="note">この画面はスタッフ用です。参加者のみなさんは合言葉なしでそのまま質問に答えられます。AI生成枠を使い切ったときは、テンプレート描画（AI生成ではありません）で完成できます。</p>
   </section>
 
   <section id="screen-quiz" class="card hidden">
@@ -374,6 +479,7 @@ var answers = ["","","","",""];
 var style = "anime";
 var step = 0;
 var lastMode = "ai";
+var templateOnly = false;
 
 function el(id){ return document.getElementById(id); }
 function show(id){
@@ -427,7 +533,7 @@ el("back-btn").onclick = function(){ if (step > 0) { step--; renderStep(); } };
 
 el("login-btn").onclick = function(){
   var code = el("code").value.trim();
-  fetch("/api/login", { method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({code:code}) })
+  fetch("/api/login", { method:"POST", headers:{"Content-Type":"application/json","X-Koma-Client":"1"}, body: JSON.stringify({code:code}) })
     .then(function(r){ return r.json().then(function(d){ return {ok:r.ok, d:d}; }); })
     .then(function(res){
       if (!res.ok) throw new Error(res.d.error || "ログインできませんでした。");
@@ -444,11 +550,12 @@ el("login-btn").onclick = function(){
 var genMessages = ["漫画を描いています…","主役を登場させています…","場面に色を塗っています…","オチを仕上げています…"];
 var genTimer = null;
 function generate(){
+  if (templateOnly) { drawTemplateComic(); return; }
   show("screen-gen");
   var i = 0;
   el("gen-msg").textContent = genMessages[0];
   genTimer = setInterval(function(){ i = (i+1) % genMessages.length; el("gen-msg").textContent = genMessages[i]; }, 4000);
-  fetch("/api/generate", { method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({answers:answers, style:style}) })
+  fetch("/api/generate", { method:"POST", headers:{"Content-Type":"application/json","X-Koma-Client":"1"}, body: JSON.stringify({answers:answers, style:style}) })
     .then(function(r){ return r.json().then(function(d){ return {ok:r.ok, d:d}; }); })
     .then(function(res){
       clearInterval(genTimer);
@@ -611,14 +718,23 @@ el("reset-btn").onclick = function(){
   answers = ["","","","",""]; style = "anime"; step = 0;
   renderStep(); show("screen-quiz");
 };
+el("login-template-btn").onclick = function(){
+  templateOnly = true; step = 0; renderStep(); show("screen-quiz");
+};
 el("template-btn").onclick = drawTemplateComic;
 el("fail-template-btn").onclick = drawTemplateComic;
 el("fail-retry-btn").onclick = generate;
 
+function startQuiz(){ step = 0; renderStep(); show("screen-quiz"); }
+var staffMode = new URLSearchParams(location.search).get("staff") === "1";
 fetch("/api/session").then(function(r){ return r.json(); }).then(function(d){
-  if (d.authenticated) { step = 0; renderStep(); show("screen-quiz"); }
-  else show("screen-login");
-}).catch(function(){ show("screen-login"); });
+  if (d.authenticated && (!staffMode || d.role === "staff")) { startQuiz(); return; }
+  if (staffMode) { show("screen-login"); return; }
+  // 参加者は合言葉なしで自動開始。失敗したらテンプレート予備へ。
+  return fetch("/api/start", { method:"POST", headers:{"Content-Type":"application/json","X-Koma-Client":"1"}, body:"{}" })
+    .then(function(r){ if (!r.ok) throw new Error("start failed"); startQuiz(); })
+    .catch(function(){ templateOnly = true; startQuiz(); });
+}).catch(function(){ templateOnly = true; startQuiz(); });
 </script>
 </body>
 </html>`;

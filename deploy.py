@@ -37,7 +37,11 @@ def main():
     metadata = {
         "main_module": "index.js",
         "compatibility_date": "2026-08-27",
-        "bindings": [{"type": "ai", "name": "AI"}],
+        "bindings": [
+            {"type": "ai", "name": "AI"},
+            {"type": "durable_object_namespace", "name": "LIMITS", "class_name": "LimitGuard"},
+        ],
+        "migrations": {"new_tag": "v1", "new_sqlite_classes": ["LimitGuard"]},
         "keep_bindings": ["secret_text"],
     }
     boundary = "----cf" + uuid.uuid4().hex
